@@ -52,7 +52,6 @@ import org.graalvm.python.embedding.GraalPyResources;
 import org.graalvm.python.embedding.VirtualFileSystem;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -65,6 +64,7 @@ import java.io.InputStreamReader;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
@@ -82,6 +82,7 @@ import java.util.logging.Logger;
 import static org.graalvm.python.embedding.test.TestUtils.IS_WINDOWS;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.hasItem;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -134,9 +135,12 @@ public class VirtualFileSystemIntegrationTest {
 
 	private Context.Builder newContextBuilder(String resourceDirectory) {
 		if (useDefaultResourcesDir(resourceDirectory)) {
-			return GraalPyResources.contextBuilder().engine(engine);
+			return Context.newBuilder().apply(GraalPyResources.forVirtualFileSystem(VirtualFileSystem.create()))
+					.engine(engine);
 		}
-		return GraalPyResources.contextBuilder(createVirtualFileSystem(resourceDirectory)).engine(engine);
+		return Context.newBuilder()
+				.apply(GraalPyResources.forVirtualFileSystem(createVirtualFileSystem(resourceDirectory)))
+				.engine(engine);
 	}
 
 	private VirtualFileSystem.Builder newVirtualFileSystemBuilder(String resourceDirectory) {
@@ -180,7 +184,8 @@ public class VirtualFileSystemIntegrationTest {
 				unixMountPoint(multiPathUnixMountPoint).//
 				windowsMountPoint(multiPathWinMountPoint).//
 				resourceLoadingClass(VirtualFileSystemIntegrationTest.class).build();
-		try (Context ctx = addTestOptions(GraalPyResources.contextBuilder(vfs)).build()) {
+		try (Context ctx = addTestOptions(Context.newBuilder().apply(GraalPyResources.forVirtualFileSystem(vfs)))
+				.build()) {
 			ctx.eval(PYTHON, "from os import listdir; listdir('"
 					+ (IS_WINDOWS ? multiPathWinMountPoint.replace("\\", "\\\\") : multiPathUnixMountPoint) + "')");
 		}
@@ -215,7 +220,6 @@ public class VirtualFileSystemIntegrationTest {
 
 	@ParameterizedTest
 	@MethodSource(VFS_DIRECTORIES_SOURCE)
-	@Disabled // GR-61545
 	public void parallelFsOperations(String vfsDir) throws ExecutionException, InterruptedException {
 		int threadsCount = Runtime.getRuntime().availableProcessors();
 		CountDownLatch latch = new CountDownLatch(threadsCount);
@@ -229,6 +233,7 @@ public class VirtualFileSystemIntegrationTest {
 		});
 
 		try (Context ctx = createContext(vfsDir, null, null)) {
+			Value pyExec = createExecWrapper(ctx);
 			Future<?>[] tasks = new Future<?>[threadsCount];
 			for (int i = 0; i < threadsCount; i++) {
 				tasks[i] = executorService.submit(() -> {
@@ -238,67 +243,73 @@ public class VirtualFileSystemIntegrationTest {
 					} catch (InterruptedException e) {
 						throw new RuntimeException(e);
 					}
-					fsOperations(ctx, "/test_mount_point/");
+					fsOperations(pyExec, "/test_mount_point/");
 				});
 			}
 
 			for (int i = 0; i < threadsCount; i++) {
 				tasks[i].get();
 			}
+		} finally {
+			executorService.shutdownNow();
 		}
 	}
 
 	public void fsOperations(Context ctx, String pathPrefix) {
+		fsOperations(createExecWrapper(ctx), pathPrefix);
+	}
+
+	private void fsOperations(Value pyExec, String pathPrefix) {
 
 		// os.path.exists
-		eval(ctx, "import os; assert os.path.exists('/test_mount_point')", pathPrefix);
-		eval(ctx, "import os; assert os.path.exists('{pathPrefix}.')", pathPrefix);
-		eval(ctx, "import os; assert os.path.exists('{pathPrefix}file1')", pathPrefix);
-		eval(ctx, "import os; assert os.path.exists('{pathPrefix}dir1')", pathPrefix);
-		eval(ctx, "import os; assert os.path.exists('{pathPrefix}dir1/')", pathPrefix);
-		eval(ctx, "import os; assert os.path.exists('{pathPrefix}emptydir')", pathPrefix);
-		eval(ctx, "import os; assert os.path.exists('{pathPrefix}emptydir/')", pathPrefix);
-		eval(ctx, "import os; assert os.path.exists('{pathPrefix}dir1/file2')", pathPrefix);
-		eval(ctx, "import os; assert not os.path.exists('{pathPrefix}doesnotexist')", pathPrefix);
-		eval(ctx, "import os; assert not os.path.exists('{pathPrefix}doesnotexist/')", pathPrefix);
+		eval(pyExec, "import os; assert os.path.exists('/test_mount_point')", pathPrefix);
+		eval(pyExec, "import os; assert os.path.exists('{pathPrefix}.')", pathPrefix);
+		eval(pyExec, "import os; assert os.path.exists('{pathPrefix}file1')", pathPrefix);
+		eval(pyExec, "import os; assert os.path.exists('{pathPrefix}dir1')", pathPrefix);
+		eval(pyExec, "import os; assert os.path.exists('{pathPrefix}dir1/')", pathPrefix);
+		eval(pyExec, "import os; assert os.path.exists('{pathPrefix}emptydir')", pathPrefix);
+		eval(pyExec, "import os; assert os.path.exists('{pathPrefix}emptydir/')", pathPrefix);
+		eval(pyExec, "import os; assert os.path.exists('{pathPrefix}dir1/file2')", pathPrefix);
+		eval(pyExec, "import os; assert not os.path.exists('{pathPrefix}doesnotexist')", pathPrefix);
+		eval(pyExec, "import os; assert not os.path.exists('{pathPrefix}doesnotexist/')", pathPrefix);
 
 		// pathlib.exists
-		eval(ctx, "from pathlib import Path; assert Path('{pathPrefix}').exists()", pathPrefix);
-		eval(ctx, "from pathlib import Path; assert Path('{pathPrefix}file1').exists()", pathPrefix);
-		eval(ctx, "from pathlib import Path; assert Path('{pathPrefix}dir1').exists()", pathPrefix);
-		eval(ctx, "from pathlib import Path; assert Path('{pathPrefix}dir1/').exists()", pathPrefix);
-		eval(ctx, "from pathlib import Path; assert Path('{pathPrefix}emptydir').exists()", pathPrefix);
-		eval(ctx, "from pathlib import Path; assert Path('{pathPrefix}emptydir/').exists()", pathPrefix);
-		eval(ctx, "from pathlib import Path; assert not Path('{pathPrefix}doesnotexist').exists()", pathPrefix);
-		eval(ctx, "from pathlib import Path; assert not Path('{pathPrefix}doesnotexist/').exists()", pathPrefix);
+		eval(pyExec, "from pathlib import Path; assert Path('{pathPrefix}').exists()", pathPrefix);
+		eval(pyExec, "from pathlib import Path; assert Path('{pathPrefix}file1').exists()", pathPrefix);
+		eval(pyExec, "from pathlib import Path; assert Path('{pathPrefix}dir1').exists()", pathPrefix);
+		eval(pyExec, "from pathlib import Path; assert Path('{pathPrefix}dir1/').exists()", pathPrefix);
+		eval(pyExec, "from pathlib import Path; assert Path('{pathPrefix}emptydir').exists()", pathPrefix);
+		eval(pyExec, "from pathlib import Path; assert Path('{pathPrefix}emptydir/').exists()", pathPrefix);
+		eval(pyExec, "from pathlib import Path; assert not Path('{pathPrefix}doesnotexist').exists()", pathPrefix);
+		eval(pyExec, "from pathlib import Path; assert not Path('{pathPrefix}doesnotexist/').exists()", pathPrefix);
 
 		// path.isfile|isdir
 
-		eval(ctx, "import os; assert os.path.isfile('{pathPrefix}file1')", pathPrefix);
-		eval(ctx, "import os; assert not os.path.isfile('{pathPrefix}dir1')", pathPrefix);
-		eval(ctx, "import os; assert not os.path.isfile('{pathPrefix}dir1/')", pathPrefix);
+		eval(pyExec, "import os; assert os.path.isfile('{pathPrefix}file1')", pathPrefix);
+		eval(pyExec, "import os; assert not os.path.isfile('{pathPrefix}dir1')", pathPrefix);
+		eval(pyExec, "import os; assert not os.path.isfile('{pathPrefix}dir1/')", pathPrefix);
 
-		eval(ctx, "import os; assert not os.path.isfile('/test_mount_point')", pathPrefix);
-		eval(ctx, "import os; assert os.path.isdir('/test_mount_point')", pathPrefix);
-		eval(ctx, "import os; assert not os.path.isdir('{pathPrefix}file1')", pathPrefix);
-		eval(ctx, "import os; assert os.path.isdir('{pathPrefix}dir1')", pathPrefix);
-		eval(ctx, "import os; assert os.path.isdir('{pathPrefix}dir1/')", pathPrefix);
+		eval(pyExec, "import os; assert not os.path.isfile('/test_mount_point')", pathPrefix);
+		eval(pyExec, "import os; assert os.path.isdir('/test_mount_point')", pathPrefix);
+		eval(pyExec, "import os; assert not os.path.isdir('{pathPrefix}file1')", pathPrefix);
+		eval(pyExec, "import os; assert os.path.isdir('{pathPrefix}dir1')", pathPrefix);
+		eval(pyExec, "import os; assert os.path.isdir('{pathPrefix}dir1/')", pathPrefix);
 
 		// pathlib.is_file|is_dir
 
-		eval(ctx, "from pathlib import Path; assert not Path('/test_mount_point').is_file()", pathPrefix);
-		eval(ctx, "from pathlib import Path; assert Path('{pathPrefix}file1').is_file()", pathPrefix);
-		eval(ctx, "from pathlib import Path; assert not Path('{pathPrefix}dir1').is_file()", pathPrefix);
-		eval(ctx, "from pathlib import Path; assert not Path('{pathPrefix}dir1/').is_file()", pathPrefix);
+		eval(pyExec, "from pathlib import Path; assert not Path('/test_mount_point').is_file()", pathPrefix);
+		eval(pyExec, "from pathlib import Path; assert Path('{pathPrefix}file1').is_file()", pathPrefix);
+		eval(pyExec, "from pathlib import Path; assert not Path('{pathPrefix}dir1').is_file()", pathPrefix);
+		eval(pyExec, "from pathlib import Path; assert not Path('{pathPrefix}dir1/').is_file()", pathPrefix);
 
-		eval(ctx, "from pathlib import Path; assert Path('/test_mount_point').is_dir()", pathPrefix);
-		eval(ctx, "from pathlib import Path; assert not Path('{pathPrefix}file1').is_dir()", pathPrefix);
-		eval(ctx, "from pathlib import Path; assert Path('{pathPrefix}dir1').is_dir()", pathPrefix);
-		eval(ctx, "from pathlib import Path; assert Path('{pathPrefix}dir1/').is_dir()", pathPrefix);
+		eval(pyExec, "from pathlib import Path; assert Path('/test_mount_point').is_dir()", pathPrefix);
+		eval(pyExec, "from pathlib import Path; assert not Path('{pathPrefix}file1').is_dir()", pathPrefix);
+		eval(pyExec, "from pathlib import Path; assert Path('{pathPrefix}dir1').is_dir()", pathPrefix);
+		eval(pyExec, "from pathlib import Path; assert Path('{pathPrefix}dir1/').is_dir()", pathPrefix);
 
 		// delete os.remove|rmdir
 
-		eval(ctx, """
+		eval(pyExec, """
 				import os
 				try:
 				    os.remove('{pathPrefix}doesnotexist')
@@ -307,7 +318,7 @@ public class VirtualFileSystemIntegrationTest {
 				else:
 				    assert False
 				""", pathPrefix);
-		eval(ctx, """
+		eval(pyExec, """
 				import os
 				try:
 				    os.remove('{pathPrefix}file1')
@@ -316,7 +327,7 @@ public class VirtualFileSystemIntegrationTest {
 				else:
 				    assert False
 				""", pathPrefix);
-		eval(ctx, """
+		eval(pyExec, """
 				import os
 				try:
 				    os.rmdir('{pathPrefix}file1')
@@ -325,7 +336,7 @@ public class VirtualFileSystemIntegrationTest {
 				else:
 				    assert False
 				""", pathPrefix);
-		eval(ctx, """
+		eval(pyExec, """
 				import os
 				try:
 				    os.remove('{pathPrefix}dir1')
@@ -334,7 +345,7 @@ public class VirtualFileSystemIntegrationTest {
 				else:
 				    assert False
 				""", pathPrefix);
-		eval(ctx, """
+		eval(pyExec, """
 				import os
 				try:
 				    os.rmdir('{pathPrefix}dir1')
@@ -343,7 +354,7 @@ public class VirtualFileSystemIntegrationTest {
 				else:
 				    assert False
 				""", pathPrefix);
-		eval(ctx, """
+		eval(pyExec, """
 				import os
 				try:
 				    os.rmdir('{pathPrefix}emptydir')
@@ -355,7 +366,7 @@ public class VirtualFileSystemIntegrationTest {
 
 		// delete pathlib.unlink|rmdir
 
-		eval(ctx, """
+		eval(pyExec, """
 				from pathlib import Path
 				try:
 				    Path('{pathPrefix}doesnotexist').unlink()
@@ -364,7 +375,7 @@ public class VirtualFileSystemIntegrationTest {
 				else:
 				    assert False
 				""", pathPrefix);
-		eval(ctx, """
+		eval(pyExec, """
 				from pathlib import Path
 				try:
 				    Path('{pathPrefix}file').unlink()
@@ -373,7 +384,7 @@ public class VirtualFileSystemIntegrationTest {
 				else:
 				    assert False
 				""", pathPrefix);
-		eval(ctx, """
+		eval(pyExec, """
 				from pathlib import Path
 				try:
 				    Path('{pathPrefix}file1').rmdir()
@@ -382,7 +393,7 @@ public class VirtualFileSystemIntegrationTest {
 				else:
 				    assert False
 				""", pathPrefix);
-		eval(ctx, """
+		eval(pyExec, """
 				from pathlib import Path
 				try:
 				    Path('{pathPrefix}dir1').unlink()
@@ -391,7 +402,7 @@ public class VirtualFileSystemIntegrationTest {
 				else:
 				    assert False
 				""", pathPrefix);
-		eval(ctx, """
+		eval(pyExec, """
 				from pathlib import Path
 				try:
 				    Path('{pathPrefix}dir1').rmdir()
@@ -400,7 +411,7 @@ public class VirtualFileSystemIntegrationTest {
 				else:
 				    assert False
 				""", pathPrefix);
-		eval(ctx, """
+		eval(pyExec, """
 				from pathlib import Path
 				try:
 				    Path('{pathPrefix}emptydir').rmdir()
@@ -412,7 +423,7 @@ public class VirtualFileSystemIntegrationTest {
 
 		// delete shutil.rmtree
 
-		eval(ctx, """
+		eval(pyExec, """
 				import shutil
 				try:
 				    shutil.rmtree('{pathPrefix}dir1')
@@ -421,7 +432,7 @@ public class VirtualFileSystemIntegrationTest {
 				else:
 				    assert False
 				""", pathPrefix);
-		eval(ctx, """
+		eval(pyExec, """
 				import shutil
 				try:
 				    shutil.rmtree('{pathPrefix}emptydir')
@@ -433,7 +444,7 @@ public class VirtualFileSystemIntegrationTest {
 
 		// os.listdir
 
-		eval(ctx, """
+		eval(pyExec, """
 				from os import listdir
 				try:
 				    f = listdir('{pathPrefix}doesnotexist')
@@ -463,7 +474,7 @@ public class VirtualFileSystemIntegrationTest {
 
 		// os.walk
 
-		eval(ctx, """
+		eval(pyExec, """
 				from os import walk
 				i = 0
 				for r, d, f in walk('{pathPrefix}doesnotexist'):
@@ -494,7 +505,7 @@ public class VirtualFileSystemIntegrationTest {
 
 		// read file
 
-		eval(ctx, """
+		eval(pyExec, """
 				with open("{pathPrefix}file1", "r") as f:
 				    l = f.readlines()
 				    assert len(l) == 2, 'expect 2 lines, got ' + len(l)
@@ -507,7 +518,7 @@ public class VirtualFileSystemIntegrationTest {
 				""", pathPrefix);
 
 		// write file
-		eval(ctx, """
+		eval(pyExec, """
 				try:
 				    f = open("{pathPrefix}file1", "w")
 				except OSError:
@@ -545,13 +556,23 @@ public class VirtualFileSystemIntegrationTest {
 		}
 	}
 
-	private static void eval(Context ctx, String s, String pathPrefix) {
-		eval(ctx, s.replace("{pathPrefix}", pathPrefix));
+	private static void eval(Value pyExec, String s, String pathPrefix) {
+		String src = patchMountPoint(s.replace("{pathPrefix}", pathPrefix));
+		pyExec.execute(src);
 	}
 
 	private static void eval(Context ctx, String s) {
 		String src = patchMountPoint(s);
 		ctx.eval(PYTHON, src);
+	}
+
+	private static Value createExecWrapper(Context ctx) {
+		ctx.eval(PYTHON, """
+				def exec_wrapper(code):
+				    __ns = {'__builtins__': __builtins__}
+				    exec(code, __ns, __ns)
+				""");
+		return ctx.getBindings(PYTHON).getMember("exec_wrapper");
 	}
 
 	private static String patchMountPoint(String src) {
@@ -577,7 +598,8 @@ public class VirtualFileSystemIntegrationTest {
 			builder = vfsBuilderFunction.apply(builder);
 		}
 		VirtualFileSystem fs = builder.build();
-		Context.Builder ctxBuilder = addTestOptions(GraalPyResources.contextBuilder(fs));
+		Context.Builder ctxBuilder = addTestOptions(
+				Context.newBuilder().apply(GraalPyResources.forVirtualFileSystem(fs)));
 		if (ctxBuilderFunction != null) {
 			ctxBuilder = ctxBuilderFunction.apply(ctxBuilder);
 		}
@@ -608,7 +630,8 @@ public class VirtualFileSystemIntegrationTest {
 				unixMountPoint(VFS_MOUNT_POINT).//
 				windowsMountPoint(VFS_WIN_MOUNT_POINT).//
 				resourceLoadingClass(VirtualFileSystemIntegrationTest.class).build();
-		try (Context context = addTestOptions(GraalPyResources.contextBuilder(fs)).build()) {
+		try (Context context = addTestOptions(Context.newBuilder().apply(GraalPyResources.forVirtualFileSystem(fs)))
+				.build()) {
 			context.eval(PYTHON, patchMountPoint("from os import listdir; listdir('/test_mount_point')"));
 		}
 
@@ -636,29 +659,63 @@ public class VirtualFileSystemIntegrationTest {
 			GraalPyResources.extractVirtualFileSystemResources(fs, resourcesDir);
 		}
 		// check extracted contents
-		InputStream stream = VirtualFileSystemIntegrationTest.class
-				.getResourceAsStream("/org.graalvm.python.vfs/fileslist.txt");
-		BufferedReader br = new BufferedReader(new InputStreamReader(stream));
-		String line;
-		while ((line = br.readLine()) != null) {
+		for (String line : readFilesListEntries("/org.graalvm.python.vfs/fileslist.txt")) {
 			line = line.substring("/org.graalvm.python.vfs/".length());
-			if (line.length() == 0) {
+			if (line.isEmpty()) {
 				continue;
 			}
 			Path extractedFile = resourcesDir.resolve(line);
 			assert Files.exists(extractedFile);
-			if (line.endsWith("/")) {
-				assert Files.isDirectory(extractedFile);
-			}
+			assert !line.endsWith("/") || Files.isDirectory(extractedFile);
 		}
 		checkExtractedFile(resourcesDir.resolve(Path.of("file1")), new String[]{"text1", "text2"});
 
 		// create context with extracted resource dir and check if we can see the
 		// extracted file
-		try (Context context = addTestOptions(GraalPyResources.contextBuilder(resourcesDir)).build()) {
+		try (Context context = addTestOptions(
+				Context.newBuilder().apply(GraalPyResources.forExternalDirectory(resourcesDir))).build()) {
 			context.eval("python", "import os; assert os.path.exists('"
 					+ resourcesDir.resolve("file1").toString().replace("\\", "\\\\") + "')");
 		}
+	}
+
+	@Test
+	public void externalResourcesBuilderPermissionsTest() throws IOException {
+		assumeTrue(!IS_WINDOWS, "POSIX permissions are not supported on Windows");
+
+		Path resourcesDir = Files.createTempDirectory("vfs-permissions-spectrum");
+		assumeTrue(Files.getFileStore(resourcesDir).supportsFileAttributeView("posix"),
+				"POSIX permissions are not supported on this filesystem");
+
+		try (VirtualFileSystem fs = VirtualFileSystem.newBuilder().resourceDirectory("GRAALPY-VFS/permissions-spectrum")
+				.resourceLoadingClass(VirtualFileSystemIntegrationTest.class).build()) {
+			GraalPyResources.extractVirtualFileSystemResources(fs, resourcesDir);
+		}
+
+		for (String line : readFilesListEntries("/GRAALPY-VFS/permissions-spectrum/fileslist.txt")) {
+			String relative = line.substring("/GRAALPY-VFS/permissions-spectrum/".length());
+			if (relative.isEmpty()) {
+				continue;
+			}
+			assertTrue(Files.exists(resourcesDir.resolve(relative)));
+		}
+
+		assertEquals(PosixFilePermissions.fromString("rwx--x--x"),
+				Files.getPosixFilePermissions(resourcesDir.resolve("public")));
+		assertEquals(PosixFilePermissions.fromString("rw-r--r--"),
+				Files.getPosixFilePermissions(resourcesDir.resolve("public/readme.txt")));
+		assertEquals(PosixFilePermissions.fromString("rwx------"),
+				Files.getPosixFilePermissions(resourcesDir.resolve("private")));
+		assertEquals(PosixFilePermissions.fromString("rw-------"),
+				Files.getPosixFilePermissions(resourcesDir.resolve("private/secret.txt")));
+		assertEquals(PosixFilePermissions.fromString("rwxr-xr-x"),
+				Files.getPosixFilePermissions(resourcesDir.resolve("exec")));
+		assertEquals(PosixFilePermissions.fromString("rwxr-x---"),
+				Files.getPosixFilePermissions(resourcesDir.resolve("exec/tool.sh")));
+		assertEquals(PosixFilePermissions.fromString("rwxr-x---"),
+				Files.getPosixFilePermissions(resourcesDir.resolve("shared")));
+		assertEquals(PosixFilePermissions.fromString("rw-r-----"),
+				Files.getPosixFilePermissions(resourcesDir.resolve("shared/data.txt")));
 	}
 
 	@Test
@@ -711,13 +768,15 @@ public class VirtualFileSystemIntegrationTest {
 				unixMountPoint(VFS_UNIX_MOUNT_POINT).//
 				windowsMountPoint(VFS_WIN_MOUNT_POINT).build();
 		assertEquals(VFS_MOUNT_POINT, vfs.getMountPoint());
-		try (Context ctx = addTestOptions(GraalPyResources.contextBuilder(vfs)).build()) {
+		try (Context ctx = addTestOptions(Context.newBuilder().apply(GraalPyResources.forVirtualFileSystem(vfs)))
+				.build()) {
 			Value paths = ctx.eval("python", getPathsSource);
 			checkPaths(paths.as(List.class), vfs.getMountPoint());
 		}
 		Path resourcesDir = Files.createTempDirectory("python-resources");
 
-		try (Context ctx = addTestOptions(GraalPyResources.contextBuilder(resourcesDir)).build()) {
+		try (Context ctx = addTestOptions(
+				Context.newBuilder().apply(GraalPyResources.forExternalDirectory(resourcesDir))).build()) {
 			Value paths = ctx.eval("python", getPathsSource);
 			checkPaths(paths.as(List.class), resourcesDir.toString());
 		}
@@ -735,10 +794,44 @@ public class VirtualFileSystemIntegrationTest {
 		return builder.engine(Engine.newBuilder("python").option("engine.WarnInterpreterOnly", "false").build());
 	}
 
+	private static List<String> readFilesListEntries(String resourcePath) throws IOException {
+		try (InputStream stream = VirtualFileSystemIntegrationTest.class.getResourceAsStream(resourcePath);
+				BufferedReader br = new BufferedReader(new InputStreamReader(stream))) {
+			List<String> entries = new java.util.ArrayList<>();
+			String line;
+			while ((line = br.readLine()) != null) {
+				String entry = parseFilesListEntry(line);
+				if (entry != null) {
+					entries.add(entry);
+				}
+			}
+			return entries;
+		}
+	}
+
+	private static String parseFilesListEntry(String line) {
+		if (line == null) {
+			return null;
+		}
+		line = line.trim();
+		if (line.isEmpty() || line.startsWith("#")) {
+			return null;
+		}
+		if (line.startsWith("/")) {
+			return line;
+		}
+		String[] parts = line.split("\\s+", 2);
+		if (parts.length != 2) {
+			throw new IllegalArgumentException("Invalid fileslist entry: " + line);
+		}
+		return parts[1];
+	}
+
 	@Test
 	public void testAnotherVfs() throws IOException {
 		try (var vfs = VirtualFileSystem.newBuilder().resourceDirectory("GRAALPY-VFS/foo").build()) {
-			try (Context ctx = addTestOptions(GraalPyResources.contextBuilder(vfs)).build()) {
+			try (Context ctx = addTestOptions(Context.newBuilder().apply(GraalPyResources.forVirtualFileSystem(vfs)))
+					.build()) {
 				eval(ctx, """
 						def test(mount_point):
 						    import os
@@ -759,7 +852,8 @@ public class VirtualFileSystemIntegrationTest {
 	@Test
 	public void testVfsWithoutVenv() throws IOException {
 		try (var vfs = VirtualFileSystem.newBuilder().resourceDirectory("SIMPLE-VFS").build()) {
-			try (Context ctx = addTestOptions(GraalPyResources.contextBuilder(vfs)).build()) {
+			try (Context ctx = addTestOptions(Context.newBuilder().apply(GraalPyResources.forVirtualFileSystem(vfs)))
+					.build()) {
 				eval(ctx, """
 						def test(mount_point):
 						    import os
@@ -773,5 +867,24 @@ public class VirtualFileSystemIntegrationTest {
 				assertEquals("simple virtual filesystem without venv\n", result.asString());
 			}
 		}
+	}
+
+	@Test
+	public void extractResourcesUsesExplicitDirectoryPermissionsWhenDirsAreListedLater() throws IOException {
+		assumeTrue(!IS_WINDOWS, "POSIX permissions are not supported on Windows");
+
+		Path resourcesDir = Files.createTempDirectory("vfs-reordered-permissions");
+		assumeTrue(Files.getFileStore(resourcesDir).supportsFileAttributeView("posix"),
+				"POSIX permissions are not supported on this filesystem");
+
+		try (VirtualFileSystem fs = VirtualFileSystem.newBuilder()
+				.resourceDirectory("GRAALPY-VFS/reordered-permissions").build()) {
+			GraalPyResources.extractVirtualFileSystemResources(fs, resourcesDir);
+		}
+
+		assertEquals(PosixFilePermissions.fromString("rwx--x--x"),
+				Files.getPosixFilePermissions(resourcesDir.resolve("foo")));
+		assertEquals(PosixFilePermissions.fromString("rwxr-x---"),
+				Files.getPosixFilePermissions(resourcesDir.resolve("foo/otherdir")));
 	}
 }
